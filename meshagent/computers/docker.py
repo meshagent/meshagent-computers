@@ -96,20 +96,12 @@ class DockerComputer:
         pass
 
     async def _exec(self, cmd: str) -> str:
-        """
-        Run 'cmd' in the container.
-        We wrap cmd in double quotes and escape any double quotes inside it,
-        so spaces or quotes don't break the shell call.
-        """
-        # Escape any existing double quotes in cmd
-        safe_cmd = cmd.replace('"', '\\"')
-
-        # Then wrap the entire cmd in double quotes for `sh -c`
-        docker_cmd = f'docker exec {self.container_name} sh -c "{safe_cmd}"'
-
-        return (await _async_check_output(docker_cmd, shell=True)).decode(
-            "utf-8", errors="ignore"
-        )
+        """Run cmd through the container shell, without invoking a host shell."""
+        return (
+            await _async_check_output(
+                "docker", "exec", self.container_name, "sh", "-c", cmd
+            )
+        ).decode("utf-8", errors="ignore")
 
     async def screenshot(self, context: ComputerContext) -> str:
         del context
