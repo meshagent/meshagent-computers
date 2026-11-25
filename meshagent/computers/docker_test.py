@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -93,16 +94,21 @@ async def test_docker_computer_commands_match_python_source(monkeypatch) -> None
 
     assert await computer._exec('echo "hi"') == "ok"
     assert calls.pop(0) == (
-        ('docker exec cua-sample-app sh -c "echo \\"hi\\""',),
-        {"shell": True},
+        ("docker", "exec", "cua-sample-app", "sh", "-c", 'echo "hi"'),
+        {},
     )
 
     assert await computer.screenshot(context=object()) == "ok"
     assert calls.pop(0) == (
         (
-            'docker exec cua-sample-app sh -c "export DISPLAY=:99 && import -window root png:- | base64 -w 0"',
+            "docker",
+            "exec",
+            "cua-sample-app",
+            "sh",
+            "-c",
+            "export DISPLAY=:99 && import -window root png:- | base64 -w 0",
         ),
-        {"shell": True},
+        {},
     )
 
     await computer.click(context=object(), x=10, y=20, button="middle")
@@ -115,67 +121,23 @@ async def test_docker_computer_commands_match_python_source(monkeypatch) -> None
     await computer.drag(context=object(), path=[])
     await computer.drag(context=object(), path=[{"x": 1, "y": 2}, {"x": 3, "y": 4}])
 
+    commands = [
+        "DISPLAY=:99 xdotool mousemove 10 20 click 2",
+        "DISPLAY=:99 xdotool mousemove 10 20 click 1",
+        "DISPLAY=:99 xdotool mousemove 3 4 click --repeat 2 1",
+        "DISPLAY=:99 xdotool mousemove 1 2",
+        "DISPLAY=:99 xdotool click 4",
+        "DISPLAY=:99 xdotool click 4",
+        "DISPLAY=:99 xdotool type -- 'don'\\''t'",
+        "DISPLAY=:99 xdotool mousemove 5 6",
+        "DISPLAY=:99 xdotool key Return+space+x",
+        "DISPLAY=:99 xdotool mousemove 1 2 mousedown 1",
+        "DISPLAY=:99 xdotool mousemove 3 4",
+        "DISPLAY=:99 xdotool mouseup 1",
+    ]
     assert calls == [
-        (
-            (
-                'docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 10 20 click 2"',
-            ),
-            {"shell": True},
-        ),
-        (
-            (
-                'docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 10 20 click 1"',
-            ),
-            {"shell": True},
-        ),
-        (
-            (
-                'docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 3 4 click --repeat 2 1"',
-            ),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 1 2"',),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool click 4"',),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool click 4"',),
-            {"shell": True},
-        ),
-        (
-            (
-                "docker exec cua-sample-app sh -c \"DISPLAY=:99 xdotool type -- 'don'\\''t'\"",
-            ),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 5 6"',),
-            {"shell": True},
-        ),
-        (
-            (
-                'docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool key Return+space+x"',
-            ),
-            {"shell": True},
-        ),
-        (
-            (
-                'docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 1 2 mousedown 1"',
-            ),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mousemove 3 4"',),
-            {"shell": True},
-        ),
-        (
-            ('docker exec cua-sample-app sh -c "DISPLAY=:99 xdotool mouseup 1"',),
-            {"shell": True},
-        ),
+        (("docker", "exec", "cua-sample-app", "sh", "-c", command), {})
+        for command in commands
     ]
 
 
@@ -195,3 +157,50 @@ async def test_docker_computer_unsupported_url_methods_raise_runtime_error() -> 
         RuntimeError, match="forward is not supported by DockerComputer"
     ):
         await computer.forward(context=object())
+
+
+@pytest.mark.asyncio
+async def test_docker_exec_keeps_shell_syntax_inside_container(tmp_path, monkeypatch):
+    docker = tmp_path / "docker"
+    arguments = tmp_path / "arguments"
+    marker = tmp_path / "host-executed"
+    docker.write_text(
+        '#!/bin/sh\nprintf \'%s\\0\' "$@" > "$MESHAGENT_DOCKER_ARGS"\nprintf ok\n'
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("MESHAGENT_DOCKER_ARGS", str(arguments))
+    attack = f"$(touch {marker}) `touch {marker}` $HOME ' \" \\\n"
+
+    async def check(computer, command):
+        assert await computer._exec(command) == "ok"
+        assert not marker.exists(), "container command executed on the host"
+        assert arguments.read_bytes().split(b"\0")[:-1] == [
+            b"exec",
+            computer.container_name.encode(),
+            b"sh",
+            b"-c",
+            command.encode(),
+        ]
+
+    computer = DockerComputer()
+    await check(computer, "echo ordinary")
+    await check(computer, attack)
+    await computer.type(context=object(), text=attack)
+    assert not marker.exists()
+    assert arguments.read_bytes().split(b"\0")[-2].decode() == (
+        "DISPLAY=:99 xdotool type -- '" + attack.replace("'", "'\\''") + "'"
+    )
+    await computer.keypress(context=object(), keys=[attack])
+    assert not marker.exists()
+    assert (
+        arguments.read_bytes().split(b"\0")[-2].decode()
+        == "DISPLAY=:99 xdotool key " + attack
+    )
+    await check(DockerComputer(container_name=attack), "echo ordinary")
+    computer = DockerComputer(display=attack)
+    await computer.screenshot(context=object())
+    assert not marker.exists()
+    assert arguments.read_bytes().split(b"\0")[-2].decode() == (
+        f"export DISPLAY={attack} && import -window root png:- | base64 -w 0"
+    )
